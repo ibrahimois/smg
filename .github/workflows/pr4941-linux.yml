@@ -1,5 +1,6 @@
 name: PR 4941 Linux validation
 
+# Publish only on the fork's validation branch; this file is not part of the PR.
 on:
   push:
     branches: [test/pr-4941-linux-validation]
@@ -15,84 +16,162 @@ concurrency:
 
 jobs:
   linux:
+    if: github.repository == 'ibrahimois/smg'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
     env:
+      TESTED_COMMIT: 'ded4c56a39663884facbe0d2140ac94d370470f8'
+      RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      SMG_REQUIRE_VIDEO_TOOLS: '1'
+      SMG_REQUIRE_TURBOJPEG: '1'
+      SMG_REQUIRE_POLICY_GUEST: '1'
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: c4b9310be1d7542c8d09a17135134aa58ddbcc9f
+          repository: ibrahimois/smg
+          ref: ${{ env.TESTED_COMMIT }}
           persist-credentials: false
-      - name: Record tested source
-        run: git rev-parse HEAD
+      - name: Verify and record tested source
+        id: source
+        run: |
+          set -euo pipefail
+          mkdir -p validation-logs
+          test "$(git rev-parse HEAD)" = "$TESTED_COMMIT"
+          git log -1 --format=fuller | tee validation-logs/source.log
+          git status --short | tee -a validation-logs/source.log
+          df -h . | tee -a validation-logs/source.log
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: System dependencies and Rust
+      - name: System dependencies and pinned Rust
+        id: setup
+        timeout-minutes: 25
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev pkg-config protobuf-compiler ffmpeg
-          rustup toolchain install 1.100.0 --profile minimal --component clippy
-          rustup toolchain install nightly --profile minimal --component rustfmt
-          rustc --version
-          mkdir -p validation-logs
+          set -euo pipefail
+          bash scripts/ci_install_build_deps.sh
+          bash scripts/ci_apt_install.sh sudo -y --no-install-recommends ffmpeg libturbojpeg
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:${CI_PROTOC_PREFIX:-$HOME/.local}/bin:$PATH"
+          rustup run 1.100.0 rustc --version | tee validation-logs/toolchain.log
+          rustup run 1.100.0 cargo --version | tee -a validation-logs/toolchain.log
+          protoc --version | tee -a validation-logs/toolchain.log
+          python --version | tee -a validation-logs/toolchain.log
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: pr4941-linux
           cache-on-failure: true
       - name: Formatting
-        run: cargo +nightly fmt --all -- --check
-      - name: WASM fixtures
-        run: bash crates/wasm/tests/fixtures/build_fixtures.sh
-      - name: Focused protocol and gateway regressions
-        timeout-minutes: 50
+        id: formatting
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
-          set -o pipefail
+          set -euo pipefail
+          rustup run nightly cargo fmt --all -- --check 2>&1 | tee validation-logs/fmt.log
+      - name: WASM storage fixtures
+        id: storage_fixtures
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash crates/wasm/tests/fixtures/build_fixtures.sh 2>&1 | tee validation-logs/wasm-storage-fixtures.log
+      - name: WASM policy fixture
+        id: policy_fixture
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash scripts/ci_install_wasm_tools.sh 2>&1 | tee validation-logs/wasm-policy-fixture.log
+          export PATH="$HOME/.local/bin:$PATH"
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup target add wasm32-unknown-unknown
+          bash examples/wasm/wasm-guest-policy/build.sh 2>&1 | tee -a validation-logs/wasm-policy-fixture.log
+      - name: Vision golden fixtures
+        id: vision_fixtures
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          python -m pip install "torch==2.15.0" "torchvision==0.29.2" --index-url https://download.pytorch.org/whl/cpu 2>&1 | tee validation-logs/vision-fixtures.log
+          python -m pip install "transformers==5.20.2" "pillow==13.0.0" "numpy==2.5.4" "scipy==1.18.1" 2>&1 | tee -a validation-logs/vision-fixtures.log
+          python crates/multimodal/scripts/generate_vision_golden.py --strict 2>&1 | tee -a validation-logs/vision-fixtures.log
+      - name: Protocol and worker wire regressions
+        id: protocols
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
           cargo test --locked -p smg-worker -p openai-protocol --features openai-protocol/axum --lib 2>&1 | tee validation-logs/protocol.log
-          cargo test --locked -p smg --lib -- endpoints::models:: workflow::steps::local::create_worker:: workflow::steps::local::discover_metadata:: workflow::steps::local::update_worker_properties:: workflow::steps::local::detect_backend:: 2>&1 | tee validation-logs/metadata.log
-          cargo test --locked -p smg --test api_tests -- model_info_tests single_model_tests 2>&1 | tee validation-logs/catalog-integration.log
-      - name: Full workspace tests
-        id: workspace
-        timeout-minutes: 50
+      - name: Worker metadata regressions
+        id: worker_metadata
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 60
         run: |
-          set -o pipefail
+          set -euo pipefail
+          cargo test --locked -p smg-worker --features workflow --lib -- model_card:: models:: workflow::create_worker:: workflow::model_list:: workflow::metadata:: workflow::discover_metadata:: workflow::detect_runtime:: 2>&1 | tee validation-logs/worker-metadata.log
+      - name: Gateway model endpoints and refresh regressions
+        id: gateway_metadata
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cargo test --locked -p smg --lib -- endpoints::models:: workflow::steps::local::update_worker_properties:: 2>&1 | tee validation-logs/gateway-metadata.log
+      - name: Model catalog API regressions
+        id: catalog_api
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cargo test --locked -p smg --test api_tests -- model_info_tests single_model_tests 2>&1 | tee validation-logs/catalog-integration.log
+      - name: Full default workspace tests
+        id: workspace
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee validation-logs/workspace-tests.log
       - name: Workspace lint without optional OpenCV
-        if: success() || failure()
         id: lint
-        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
         run: |
-          set -o pipefail
+          set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee validation-logs/clippy.log
       - name: Python binding build and import
-        if: success() || failure()
         id: python
-        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
         run: |
-          set -o pipefail
-          python -m venv /tmp/smg-validation-venv
-          source /tmp/smg-validation-venv/bin/activate
-          pip install maturin
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/smg-validation-venv"
+          source "$RUNNER_TEMP/smg-validation-venv/bin/activate"
+          python -m pip install maturin
           make python-dev JOBS=2 2>&1 | tee validation-logs/python.log
-          python -c 'import smg.smg_rs'
+          python -c 'import smg.smg_rs' 2>&1 | tee -a validation-logs/python.log
       - name: Upload validation logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pr4941-linux-validation
           path: validation-logs/
+          retention-days: 14
       - name: Require every validation step to pass
-        if: success() || failure()
+        if: always()
         env:
-          WORKSPACE_RESULT: ${{ steps.workspace.outcome }}
-          LINT_RESULT: ${{ steps.lint.outcome }}
-          PYTHON_RESULT: ${{ steps.python.outcome }}
+          VALIDATION_RESULTS: ${{ toJSON(steps) }}
         run: |
-          test "$WORKSPACE_RESULT" = success
-          test "$LINT_RESULT" = success
-          test "$PYTHON_RESULT" = success
-
+          python3 - <<'PYTHON'
+          import json, os, sys
+          steps = json.loads(os.environ["VALIDATION_RESULTS"])
+          required = ["source", "setup", "formatting", "storage_fixtures", "policy_fixture", "vision_fixtures", "protocols", "worker_metadata", "gateway_metadata", "catalog_api", "workspace", "lint", "python"]
+          failed = [name for name in required if steps.get(name, {}).get("outcome") != "success"]
+          for name in required:
+              print(f"{name}: {steps.get(name, {}).get('outcome', 'missing')}")
+          sys.exit(bool(failed))
+          PYTHON
